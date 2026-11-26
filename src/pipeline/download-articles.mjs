@@ -79,14 +79,25 @@ async function clickViewPDFAndGetPage(context, page) {
   if (popup) {
     await popup.waitForLoadState('domcontentloaded', { timeout: 20000 }).catch(() => {});
 
-    // The publisher URL is captured while the popup is mid-navigation, because some
-    // publishers (IEEE via xplorestaging) land on /document/<id> and then client-side
-    // redirect away from the id. Reading url() later would lose it.
+    // The popup event can fire while the page is still about:blank;
+    // wait for a real publisher URL before deciding anything.
+    let blankWait = 0;
+    while ((popup.url() === "about:blank" || popup.url() === "") && blankWait < 10000) {
+      await sleep(500);
+      blankWait += 500;
+    }
+
+    // The publisher URL is captured while the popup is mid-navigation, because
+    // some publishers (IEEE via xplorestaging) land on /document/<id> and then
+    // client-side redirect away from the id. Reading url() later would lose it.
+    // Non-IEEE publishers (ScienceDirect, MDPI, ...) never show /document/<id>,
+    // so only wait while the URL still looks like an IEEE document page.
     let waited = 0;
     let stableMs = 0;
     let currentUrl = popup.url();
+    const looksLikeIeee = (u) => /\/document\/\d+/.test(u) || /ieee\.org|ez138/i.test(u);
 
-    while (!/\/document\/\d+/.test(currentUrl) && waited < 30000) {
+    while (looksLikeIeee(currentUrl) && !/\/document\/\d+/.test(currentUrl) && waited < 30000) {
       await sleep(500);
       waited += 500;
       const next = popup.url();
@@ -97,25 +108,60 @@ async function clickViewPDFAndGetPage(context, page) {
       if (stableMs >= 5000) break;
     }
 
-    if (!/\/document\/\d+/.test(currentUrl)) {
+    if (!/\/document\/\d+/.test(currentUrl) && looksLikeIeee(currentUrl)) {
       const reason = waited >= 30000 ? "Timeout" : "URL do publisher sem ID de artigo";
       log.warn(`${reason}. URL: ${currentUrl}`);
-    } else {
+    } else if (/\/document\/\d+/.test(currentUrl)) {
       log.step(`Aguardado ${waited}ms para ID`);
     }
-    return { page: popup, url: currentUrl };
+
+    // Redirect the popup onto the CAPES ezproxy so subscribed publishers
+    // (ScienceDirect, Springer, ...) render the authenticated full text.
+    // OA hosts are skipped: they serve the PDF directly without a session.
+    if (currentUrl.startsWith("http") && !isOaPublisher(new URL(currentUrl).hostname)) {
+      const proxied = proxiedUrl(currentUrl);
+      if (proxied !== currentUrl) {
+        log.step(`Redirecionando via CAPES proxy: ${proxied}`);
+        await popup.goto(proxied, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
+      }
+    }
+    return { page: popup, url: popup.url() };
   }
 
   await sleep(3000);
   const pages = context.pages();
   if (pages.length > 1) {
     const latest = pages[pages.length - 1];
+    let blankWait = 0;
+    while ((latest.url() === "about:blank" || latest.url() === "") && blankWait < 10000) {
+      await sleep(500);
+      blankWait += 500;
+    }
     log.step(`Aba detectada: ${latest.url()}`);
+    // Same ezproxy redirect as the popup path: subscribed publishers
+    // need the CAPES session to render the full text.
+    const tabUrl = latest.url();
+    if (tabUrl.startsWith("http") && !isOaPublisher(new URL(tabUrl).hostname)) {
+      const proxied = proxiedUrl(tabUrl);
+      if (proxied !== tabUrl) {
+        log.step(`Redirecionando via CAPES proxy: ${proxied}`);
+        await latest.goto(proxied, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
+      }
+    }
     return { page: latest, url: latest.url() };
   }
 
   log.warn("Nenhuma nova aba detectada após clique");
   return null;
+}
+
+/**
+ * Fetch a PDF through a browser page, tolerating both rendered pages
+ * (read the response body) and browser downloads (wait for the event).
+ * Used for direct PDF links that trigger a download instead of a page.
+ */
+async function downloadOaPdfViaBrowser(context, pdfUrl, filepath) {
+  return fetchPdfViaBrowser(context, pdfUrl, filepath);
 }
 
 function extractIEEEArticleId(url) {
@@ -137,16 +183,111 @@ function isIEEEUrl(url) {
   return /ieee\.org/i.test(url);
 }
 
-function remapToProxy(url) {
+const EZPROXY_SUFFIX = new URL(IEEE_BASE_URL).hostname.replace(/^[^.]+\./, "");
+
+// Truly open-access hosts: served without a CAPES session.
+const OA_PUBLISHER_HOSTS = [
+  "mdpi.com",
+  "arxiv.org",
+  "pmc.ncbi.nlm.nih.gov",
+  "doaj.org",
+  "core.ac.uk",
+  "hal.science",
+  "openresearchlibrary.org",
+  "semanticscholar.org",
+];
+
+function isOaPublisher(hostname) {
+  const host = hostname.toLowerCase();
+  return OA_PUBLISHER_HOSTS.some(domain => host === domain || host.endsWith(`.${domain}`));
+}
+
+/**
+ * Rewrite a publisher URL onto the CAPES ezproxy host
+ * (www.sciencedirect.com → www-sciencedirect-com.ez138.periodicos.capes.gov.br).
+ * URLs already on the ezproxy host pass through unchanged.
+ */
+function proxiedUrl(url) {
   try {
     const u = new URL(url);
-    const proxyBase = new URL(IEEE_BASE_URL);
-    u.hostname = proxyBase.hostname;
-    u.port = proxyBase.port;
-    u.protocol = proxyBase.protocol;
+    if (u.hostname.toLowerCase().endsWith(EZPROXY_SUFFIX)) return url;
+    u.hostname = u.hostname.replace(/\./g, "-") + "." + EZPROXY_SUFFIX;
     return u.toString();
   } catch {
     return url;
+  }
+}
+
+function remapToProxy(url) {
+  return proxiedUrl(url);
+}
+
+/**
+ * Fetch a PDF through a browser page, tolerating both rendered pages
+ * (read the response body) and browser downloads (wait for the event).
+ * Used for direct PDF links that trigger a download instead of a page.
+ */
+async function fetchPdfViaBrowser(context, pdfUrl, filepath) {
+  const pdfPage = await context.newPage();
+  try {
+    const downloadPromise = pdfPage.waitForEvent('download', { timeout: 30000 }).catch(() => null);
+    let resp = null;
+    try {
+      resp = await pdfPage.goto(pdfUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    } catch (err) {
+      // Playwright throws "Download is starting" when navigation becomes a download.
+      if (!/download/i.test(err.message)) log.warn(`PDF via navegador: ${err.message}`);
+    }
+
+    const download = await downloadPromise;
+    if (download) {
+      await download.saveAs(filepath);
+      return true;
+    }
+
+    if (resp && resp.status() >= 400) {
+      log.warn(`PDF via navegador: status ${resp.status()}`);
+      return false;
+    }
+
+    // Navigation may become a download (Playwright discards the response
+    // body in that case) or serve HTML. Fetch the bytes in-page so the
+    // request carries the ezproxy session cookies.
+    const result = await pdfPage.evaluate(async (url) => {
+      try {
+        const r = await fetch(url, { credentials: 'include' });
+        if (!r.ok) return { error: `status ${r.status}` };
+        const ct = r.headers.get('content-type') || '';
+        if (!/pdf/i.test(ct)) return { error: `content-type ${ct}` };
+        const buf = await r.arrayBuffer();
+        let binary = '';
+        const bytes = new Uint8Array(buf);
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return { base64: btoa(binary) };
+      } catch (e) {
+        return { error: e.message };
+      }
+    }, pdfUrl).catch((e) => ({ error: e.message }));
+
+    if (result.error) {
+      log.warn(`PDF via navegador: fetch falhou (${result.error})`);
+      return false;
+    }
+    const buf = Buffer.from(result.base64, 'base64');
+    if (!buf.toString('latin1', 0, 5).startsWith('%pdf')) {
+      log.warn('PDF via navegador: conteúdo não é PDF');
+      return false;
+    }
+    await fs.promises.writeFile(filepath, buf);
+    return true;
+  } catch (err) {
+    log.warn(`PDF via navegador falhou: ${err.message}`);
+    return false;
+  } finally {
+    await pdfPage.close().catch(() => {});
   }
 }
 
@@ -237,9 +378,45 @@ async function downloadIEEEPDF(context, ieeeUrl, downloadsDir, filename) {
   }
 }
 
+async function waitForDownloadAndSave(publisherPage, downloadsDir, filename) {
+  const context = publisherPage.context();
+  const downloadPromise = publisherPage.waitForEvent('download', { timeout: 15000 }).catch(() => null);
+  const pagePromise = context.waitForEvent('page', { timeout: 15000 }).catch(() => null);
+
+  const [download, newTab] = await Promise.all([downloadPromise, pagePromise]);
+
+  const filepath = path.join(downloadsDir, filename);
+
+  if (download) {
+    await download.saveAs(filepath);
+    return { success: true, filename, filepath };
+  }
+
+  if (newTab) {
+    log.step(`Nova aba PDF: ${newTab.url()}`);
+    const tabDownload = await newTab.waitForEvent('download', { timeout: 15000 }).catch(() => null);
+    if (tabDownload) {
+      await tabDownload.saveAs(filepath);
+      return { success: true, filename, filepath };
+    }
+    await newTab.close().catch(() => {});
+  }
+
+  return { success: false, error: "download-failed" };
+}
+
 async function clickPDFAndDownload(publisherPage, downloadsDir, filename) {
   await publisherPage.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
   await sleep(2000);
+
+  // The article's own PII from the current URL (ScienceDirect):
+  // pdfft links for other articles in recommendations are rejected.
+  const selfPii = (() => {
+    try {
+      const m = publisherPage.url().match(/\/pii\/(S\d{10,})/i);
+      return m ? m[1].toUpperCase() : null;
+    } catch { return null; }
+  })();
 
   const pdfSelectors = [
     'a.xpl-btn-pdf',
@@ -247,19 +424,91 @@ async function clickPDFAndDownload(publisherPage, downloadsDir, filename) {
     '.xpl-btn-pdf',
     '[class*="pdf-btn"] a',
     'a[class*="pdf"]',
+    'a[href$="/pdf"]',
+    'a[href*="/pdf?"]',
+    'a[href*=".pdf"]:not([href*="flyer"]):not([href*="banner"]):not([href*="promo"])',
+    'a[download]',
+    'a[download*=".pdf"]',
+    'button:has-text("PDF")',
+    'button:has-text("Download PDF")',
+    'a:has-text("PDF")',
+    'a:has-text("Download")',
   ];
 
   let pdfHref = null;
   let pdfEl = null;
 
   for (const sel of pdfSelectors) {
-    const el = publisherPage.locator(sel).first();
-    const visible = await el.isVisible({ timeout: 3000 }).catch(() => false);
-    if (visible) {
-      pdfHref = await el.getAttribute('href').catch(() => null);
+    const candidates = publisherPage.locator(sel);
+    const count = await candidates.count();
+    for (let i = 0; i < count; i++) {
+      const el = candidates.nth(i);
+      const visible = await el.isVisible({ timeout: 1000 }).catch(() => false);
+      if (!visible) continue;
+      const href = await el.getAttribute('href').catch(() => null) || '';
+      const piiMatch = href.match(/\/pii\/(S\d{10,})/i);
+      // Skip pdfft links that belong to a different article (recommendations).
+      if (selfPii && piiMatch && piiMatch[1].toUpperCase() !== selfPii) continue;
+      pdfHref = href;
       pdfEl = el;
-      log.step(`PDF button found: ${sel} href="${pdfHref}"`);
+      log.step(`PDF button found: ${sel}${piiMatch ? ` (PII ${piiMatch[1]})` : ''}`);
       break;
+    }
+    if (pdfEl) break;
+  }
+  // DOM-based fallback: scan for any link/button with .pdf in href or PDF-related text
+  if (!pdfEl) {
+    log.step("Buscando avançada no DOM por link PDF...");
+    const domResult = await publisherPage.evaluate((selfPii) => {
+      const keywords = ['pdf', 'download', 'full text', 'full-text', 'get pdf', 'save paper'];
+      const elements = document.querySelectorAll('a[href], button');
+      for (const el of elements) {
+        const href = el.getAttribute('href') || '';
+        const text = (el.textContent || el.getAttribute('aria-label') || '').toLowerCase().trim();
+        const isPdfHref = href.toLowerCase().includes('.pdf');
+        const hasKeyword = keywords.some(kw => text.includes(kw));
+        if (isPdfHref || hasKeyword) {
+          const rect = el.getBoundingClientRect();
+          const pii = (href.match(/\/pii\/(S\d{10,})/i) || [])[1];
+          if (selfPii && pii && pii.toUpperCase() !== selfPii) continue;
+          if (rect.width > 0 && rect.height > 0) {
+            return { href, text, tag: el.tagName };
+          }
+        }
+      }
+      return null;
+    }, selfPii).catch(() => null);
+
+
+
+    if (domResult) {
+      log.step(`PDF encontrado via DOM: <${domResult.tag}> "${domResult.text}"`);
+      const clicked = await publisherPage.evaluate((targetHref, targetText, targetTag) => {
+        const elements = document.querySelectorAll('a[href], button');
+        for (const el of elements) {
+          const href = el.getAttribute('href') || '';
+          const text = (el.textContent || el.getAttribute('aria-label') || '').toLowerCase().trim();
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0 && href === targetHref && el.tagName === targetTag) {
+            el.click();
+            return true;
+          }
+        }
+        for (const el of elements) {
+          const text = (el.textContent || '').toLowerCase().trim();
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0 && text === targetText && el.tagName === targetTag) {
+            el.click();
+            return true;
+          }
+        }
+        return false;
+      }, domResult.href, domResult.text, domResult.tag).catch(() => false);
+
+      if (clicked) {
+        pdfHref = domResult.href;
+        return await waitForDownloadAndSave(publisherPage, downloadsDir, filename);
+      }
     }
   }
 
@@ -269,41 +518,32 @@ async function clickPDFAndDownload(publisherPage, downloadsDir, filename) {
 
   const filepath = path.join(downloadsDir, filename);
 
-  if (pdfHref) {
-    const baseUrl = publisherPage.url().replace(/\/document\/.*/, '');
+  if (pdfHref && pdfEl) {
     const absoluteHref = pdfHref.startsWith('http') ? pdfHref : `${new URL(publisherPage.url()).origin}${pdfHref}`;
     log.step(`Navegando para PDF: ${absoluteHref}`);
 
-    const context = publisherPage.context();
-    const downloadPromise = context.waitForEvent('page', { timeout: 15000 }).catch(() => null);
-    const pageDownloadPromise = publisherPage.waitForEvent('download', { timeout: 15000 }).catch(() => null);
-
-    await pdfEl.click();
-
-    const [download, newTab] = await Promise.all([
-      pageDownloadPromise,
-      downloadPromise,
-    ]);
-
-    if (download) {
-      await download.saveAs(filepath);
-      return { success: true, filename, filepath };
-    }
-
-    if (newTab) {
-      log.step(`Nova aba PDF: ${newTab.url()}`);
-      const tabDownload = await newTab.waitForEvent('download', { timeout: 15000 }).catch(() => null);
-      if (tabDownload) {
-        await tabDownload.saveAs(filepath);
+    // Direct PDF/pdfft links (ScienceDirect, ...): fetch the bytes instead of
+    // clicking — clicking opens a viewer tab that Playwright cannot save.
+    if (/\/pdfft\b|\.pdf\b/i.test(absoluteHref)) {
+      const ok = await fetchPdfViaBrowser(publisherPage.context(), absoluteHref, filepath);
+      if (ok) {
+        const bytes = (await fs.promises.stat(filepath)).size;
+        log.step(`PDF salvo via navegador (${bytes} bytes)`);
         return { success: true, filename, filepath };
       }
+      return { success: false, error: "download-failed" };
     }
+
+    // Non-direct links: click and save the resulting download.
+    await pdfEl.click();
+    return await waitForDownloadAndSave(publisherPage, downloadsDir, filename);
   }
 
   return { success: false, error: "download-failed" };
 }
 
-async function downloadViaOpenAlex(article, downloadsDir, filename, { doi } = {}) {
+
+async function downloadViaOpenAlex(article, downloadsDir, filename, { doi, context } = {}) {
   log.step(`OpenAlex: buscando por título "${article.title}"...`);
   const work = await findWorkByTitle({ title: article.title, doi, year: article.year });
   if (!work) {
@@ -317,9 +557,31 @@ async function downloadViaOpenAlex(article, downloadsDir, filename, { doi } = {}
   }
   log.step(`OpenAlex: PDF aberto (${oa.isOa ? "OA" : "fechado?"}): ${oa.pdfUrl}`);
   const filepath = path.join(downloadsDir, filename);
-  const result = await downloadOpenAccessPdf(oa.pdfUrl, filepath);
-  log.step(`OpenAlex: PDF salvo em ${filepath} (${result.bytes} bytes)`);
-  return { success: true, filename, filepath, openalexId: work.id, source: "openalex" };
+  try {
+    const result = await downloadOpenAccessPdf(oa.pdfUrl, filepath);
+    log.step(`OpenAlex: PDF salvo em ${filepath} (${result.bytes} bytes)`);
+    return { success: true, filename, filepath, openalexId: work.id, source: "openalex" };
+  } catch (err) {
+    // Plain fetch blocked (403/Cloudflare): retry through the browser session,
+    // via the CAPES ezproxy for subscribed hosts (ACM DL, ...).
+    log.warn(`OpenAlex download falhou (${err.message}) — tentando via navegador...`);
+    if (context) {
+      let browserUrl = oa.pdfUrl;
+      try {
+        const host = new URL(oa.pdfUrl).hostname;
+        if (!isOaPublisher(host)) {
+          browserUrl = proxiedUrl(oa.pdfUrl);
+          if (browserUrl !== oa.pdfUrl) log.step(`OpenAlex via CAPES proxy: ${browserUrl}`);
+        }
+      } catch {}
+      if (await downloadOaPdfViaBrowser(context, browserUrl, filepath)) {
+        const bytes = (await fs.promises.stat(filepath)).size;
+        log.step(`OpenAlex (navegador): PDF salvo em ${filepath} (${bytes} bytes)`);
+        return { success: true, filename, filepath, openalexId: work.id, source: "openalex" };
+      }
+    }
+    throw err;
+  }
 }
 
 async function downloadArticlePDF(context, page, article, downloadsDir) {
@@ -327,7 +589,7 @@ async function downloadArticlePDF(context, page, article, downloadsDir) {
   const filename = `${article.id}_${safeTitle}.pdf`;
 
   // OpenAlex primeiro: PDF de acesso aberto, sem depender da sessão CAPES.
-  const openalex = await downloadViaOpenAlex(article, downloadsDir, filename, { doi: article.doi }).catch(err => {
+  const openalex = await downloadViaOpenAlex(article, downloadsDir, filename, { doi: article.doi, context }).catch(err => {
     log.warn(`OpenAlex falhou (${err.message}) — tentando via CAPES/Scopus...`);
     return { success: false, error: `openalex-error:${err.message}` };
   });
@@ -356,6 +618,22 @@ async function downloadArticlePDF(context, page, article, downloadsDir) {
 
     const publisherUrl = nav.url || publisherPage.url();
     log.step(`Publisher URL: ${publisherUrl}`);
+
+    // MDPI is open access: the article URL + "/pdf" serves the PDF
+    // directly. Skip the DOM button hunt (it matched the promo flyer).
+    if (/mdpi\.com/i.test(publisherUrl)) {
+      const mdpiPdfUrl = publisherUrl.split("?")[0].replace(/\/$/, "") + "/pdf";
+      const filepath = path.join(downloadsDir, filename);
+      log.step(`MDPI: PDF direto: ${mdpiPdfUrl}`);
+      if (await downloadOaPdfViaBrowser(context, mdpiPdfUrl, filepath)) {
+        const bytes = (await fs.promises.stat(filepath)).size;
+        log.step(`MDPI: PDF salvo (${bytes} bytes)`);
+        await publisherPage.close().catch(() => {});
+        return { success: true, filename, filepath, doi, publisherUrl, openalex, source: "mdpi" };
+      }
+      await publisherPage.close().catch(() => {});
+      return { success: false, error: "mdpi-pdf-failed", doi, publisherUrl, openalex };
+    }
 
     if (isIEEEUrl(publisherUrl)) {
       let ieeeId = extractIEEEArticleId(publisherUrl);

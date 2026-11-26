@@ -394,12 +394,7 @@ make rename ~/Downloads/artigo.pdf "85098064539_VerifyandRevive: Secure Detectio
 # → 85098064539_VerifyandRevive__Secure_Detection_and_Recovery_of_.pdf
 ```
 
-Para o `make download` não tentar baixar de novo, registre o artigo como concluído. A checagem de pendências lê todos os `downloads-*.jsonl` em `artifacts/output/extract/downloads/logs/` e considera concluído qualquer linha com `id` + `success: true` (o nome do arquivo não importa):
-
-```sh
-echo '{"id":"85098064539","success":true}' \
-  >> artifacts/output/extract/downloads/logs/downloads-manual.jsonl
-```
+O `make rename` já registra o artigo como concluído automaticamente em `artifacts/output/extract/downloads/logs/downloads-manual.jsonl`. A checagem de pendências lê todos os `downloads-*.jsonl` nesse diretório e considera concluído qualquer linha com `id` + `success: true` (o nome do arquivo não importa), então o próximo `make download` não vai tentar baixar o mesmo artigo de novo.
 
 
 ---

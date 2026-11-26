@@ -237,6 +237,33 @@ async function downloadIEEEPDF(context, ieeeUrl, downloadsDir, filename) {
   }
 }
 
+async function waitForDownloadAndSave(publisherPage, downloadsDir, filename) {
+  const context = publisherPage.context();
+  const downloadPromise = publisherPage.waitForEvent('download', { timeout: 15000 }).catch(() => null);
+  const pagePromise = context.waitForEvent('page', { timeout: 15000 }).catch(() => null);
+
+  const [download, newTab] = await Promise.all([downloadPromise, pagePromise]);
+
+  const filepath = path.join(downloadsDir, filename);
+
+  if (download) {
+    await download.saveAs(filepath);
+    return { success: true, filename, filepath };
+  }
+
+  if (newTab) {
+    log.step(`Nova aba PDF: ${newTab.url()}`);
+    const tabDownload = await newTab.waitForEvent('download', { timeout: 15000 }).catch(() => null);
+    if (tabDownload) {
+      await tabDownload.saveAs(filepath);
+      return { success: true, filename, filepath };
+    }
+    await newTab.close().catch(() => {});
+  }
+
+  return { success: false, error: "download-failed" };
+}
+
 async function clickPDFAndDownload(publisherPage, downloadsDir, filename) {
   await publisherPage.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
   await sleep(2000);
@@ -247,6 +274,13 @@ async function clickPDFAndDownload(publisherPage, downloadsDir, filename) {
     '.xpl-btn-pdf',
     '[class*="pdf-btn"] a',
     'a[class*="pdf"]',
+    'a[href*=".pdf"]',
+    'a[download]',
+    'a[download*=".pdf"]',
+    'button:has-text("PDF")',
+    'button:has-text("Download PDF")',
+    'a:has-text("PDF")',
+    'a:has-text("Download")',
   ];
 
   let pdfHref = null;
@@ -258,8 +292,60 @@ async function clickPDFAndDownload(publisherPage, downloadsDir, filename) {
     if (visible) {
       pdfHref = await el.getAttribute('href').catch(() => null);
       pdfEl = el;
-      log.step(`PDF button found: ${sel} href="${pdfHref}"`);
+      log.step(`PDF button found: ${sel}`);
       break;
+    }
+  }
+
+  // DOM-based fallback: scan for any link/button with .pdf in href or PDF-related text
+  if (!pdfEl) {
+    log.step("Buscando avançada no DOM por link PDF...");
+    const domResult = await publisherPage.evaluate(() => {
+      const keywords = ['pdf', 'download', 'full text', 'full-text', 'get pdf', 'save paper'];
+      const elements = document.querySelectorAll('a[href], button');
+      for (const el of elements) {
+        const href = el.getAttribute('href') || '';
+        const text = (el.textContent || el.getAttribute('aria-label') || '').toLowerCase().trim();
+        const isPdfHref = href.toLowerCase().includes('.pdf');
+        const hasKeyword = keywords.some(kw => text.includes(kw));
+        if (isPdfHref || hasKeyword) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            return { href, text, tag: el.tagName };
+          }
+        }
+      }
+      return null;
+    }).catch(() => null);
+
+    if (domResult) {
+      log.step(`PDF encontrado via DOM: <${domResult.tag}> "${domResult.text}"`);
+      const clicked = await publisherPage.evaluate((targetHref, targetText, targetTag) => {
+        const elements = document.querySelectorAll('a[href], button');
+        for (const el of elements) {
+          const href = el.getAttribute('href') || '';
+          const text = (el.textContent || el.getAttribute('aria-label') || '').toLowerCase().trim();
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0 && href === targetHref && el.tagName === targetTag) {
+            el.click();
+            return true;
+          }
+        }
+        for (const el of elements) {
+          const text = (el.textContent || '').toLowerCase().trim();
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0 && text === targetText && el.tagName === targetTag) {
+            el.click();
+            return true;
+          }
+        }
+        return false;
+      }, domResult.href, domResult.text, domResult.tag).catch(() => false);
+
+      if (clicked) {
+        pdfHref = domResult.href;
+        return await waitForDownloadAndSave(publisherPage, downloadsDir, filename);
+      }
     }
   }
 
@@ -269,35 +355,13 @@ async function clickPDFAndDownload(publisherPage, downloadsDir, filename) {
 
   const filepath = path.join(downloadsDir, filename);
 
-  if (pdfHref) {
+  if (pdfHref && pdfEl) {
     const baseUrl = publisherPage.url().replace(/\/document\/.*/, '');
     const absoluteHref = pdfHref.startsWith('http') ? pdfHref : `${new URL(publisherPage.url()).origin}${pdfHref}`;
     log.step(`Navegando para PDF: ${absoluteHref}`);
 
-    const context = publisherPage.context();
-    const downloadPromise = context.waitForEvent('page', { timeout: 15000 }).catch(() => null);
-    const pageDownloadPromise = publisherPage.waitForEvent('download', { timeout: 15000 }).catch(() => null);
-
     await pdfEl.click();
-
-    const [download, newTab] = await Promise.all([
-      pageDownloadPromise,
-      downloadPromise,
-    ]);
-
-    if (download) {
-      await download.saveAs(filepath);
-      return { success: true, filename, filepath };
-    }
-
-    if (newTab) {
-      log.step(`Nova aba PDF: ${newTab.url()}`);
-      const tabDownload = await newTab.waitForEvent('download', { timeout: 15000 }).catch(() => null);
-      if (tabDownload) {
-        await tabDownload.saveAs(filepath);
-        return { success: true, filename, filepath };
-      }
-    }
+    return await waitForDownloadAndSave(publisherPage, downloadsDir, filename);
   }
 
   return { success: false, error: "download-failed" };

@@ -2,8 +2,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const TITLE_MAX_LEN = 50;
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, "..");
 
 /** Expands a leading `~` (the Makefile recipe quotes the value, so the shell won't do it). */
 function expandHome(p) {
@@ -25,6 +30,22 @@ export function buildDownloadFilename(name) {
   const title = sep === -1 ? "" : raw.slice(sep + 1);
   const safeTitle = title.replace(/[^a-zA-Z0-9]/g, "_").substring(0, TITLE_MAX_LEN);
   return safeTitle ? `${id}_${safeTitle}.pdf` : `${id}.pdf`;
+}
+
+export function extractId(name) {
+  const raw = String(name ?? "").trim().replace(/\.pdf$/i, "");
+  const sep = raw.indexOf("_");
+  return sep === -1 ? raw : raw.slice(0, sep);
+}
+
+/** Appends a completion marker so readDoneDownloadIds() skips this article on the next `make download`. */
+function registerAsDownloaded(id) {
+  const logsDir = path.join(ROOT, "artifacts", "output", "extract", "downloads", "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  const logFile = path.join(logsDir, "downloads-manual.jsonl");
+  const entry = { id, success: true, source: "manual-rename", timestamp: new Date().toISOString() };
+  fs.appendFileSync(logFile, JSON.stringify(entry) + "\n", "utf8");
+  return logFile;
 }
 
 function main(argv) {
@@ -50,6 +71,7 @@ function main(argv) {
 
   if (src === dest) {
     console.log(`Já está nomeado assim: ${path.basename(src)}`);
+    registerAsDownloaded(extractId(name));
     return;
   }
   if (fs.existsSync(dest)) {
@@ -59,6 +81,8 @@ function main(argv) {
 
   fs.renameSync(src, dest);
   console.log(`✓ ${path.basename(src)} → ${path.basename(dest)}`);
+  const logFile = registerAsDownloaded(extractId(name));
+  console.log(`  Registrado como concluído: ${logFile}`);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

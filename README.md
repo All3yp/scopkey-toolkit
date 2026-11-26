@@ -49,6 +49,18 @@ make test             # roda a suíte de testes
 - Arquivo de buscas customizado (`.json`/`.jsonl`): `make collect caminho/buscas.jsonl` (idem `collect-extract`); no `download`: `make download caminho/lista.jsonl`.
 - Ordenação local: `make sortby ARGS="--preset cited-highest"`.
 
+### Download manual (PDF não obtido automaticamente)
+
+Quando o `make download` não consegue o PDF (sem acesso ao publisher e sem PDF de acesso aberto no OpenAlex), baixe manualmente:
+
+```sh
+# Renomeia e registra como concluído em um único passo
+make rename artifacts/output/extract/downloads/somearticle.pdf \
+  "0000_Evaluation of delay..."
+# → <id>_Evaluation_of_delay..pdf
+#   Registrado como concluído: artifacts/output/extract/downloads/logs/downloads-manual.jsonl
+```
+
 ## Licença
 
 Este projeto está licenciado conforme [LICENSE.md](LICENSE.md).  
